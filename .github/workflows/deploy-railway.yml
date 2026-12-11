@@ -1,0 +1,93 @@
+name: Deploy Backend to Railway
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: railway-production-deploy
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Pre-deploy CI Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - name: Verify Docker build
+        run: docker build -t dooars-backend-prod:latest .
+
+  deploy:
+    name: Deploy to Railway (Production)
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.PROD_API_URL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Check required Railway token
+        run: |
+          if [ -z "${{ secrets.RAILWAY_TOKEN }}" ]; then
+            echo "::error::Missing RAILWAY_TOKEN (Project Token for production environment) in GitHub Secrets."
+            exit 1
+          fi
+
+      - name: Install Railway CLI
+        run: npm install -g @railway/cli
+
+      - name: Deploy to Railway
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          if [ -n "${{ vars.RAILWAY_SERVICE }}" ]; then
+            railway up --ci --service "${{ vars.RAILWAY_SERVICE }}"
+          else
+            railway up --ci
+          fi
+
+      - name: Post-deploy production smoke check
+        if: ${{ vars.PROD_API_URL != '' }}
+        run: |
+          API_URL="${{ vars.PROD_API_URL }}"
+          API_URL="${API_URL%/}"
+          HEALTHY=false
+
+          for i in $(seq 1 12); do
+            if RESP=$(curl -fsS "$API_URL/"); then
+              echo "Health response: $RESP"
+              if echo "$RESP" | grep -q '"status":"running"'; then
+                HEALTHY=true
+                break
+              fi
+            fi
+            echo "Waiting for Railway service to become healthy ($i/12)..."
+            sleep 5
+          done
+
+          if [ "$HEALTHY" != "true" ]; then
+            echo "::error::Health check failed after 12 attempts at $API_URL/"
+            exit 1
+          fi
+
+          AUTH_CFG=$(curl -fsS "$API_URL/api/auth/config")
+          echo "Auth config: $AUTH_CFG"
+          echo "$AUTH_CFG" | grep -q '"cookieSameSite":"none"'
+          echo "$AUTH_CFG" | grep -q '"cookieSecure":true'
+          echo "Production smoke checks passed."
